@@ -1,42 +1,154 @@
-# Lijst van Appx-pakketten die je wilt controleren en verwijderen
-# Dit is het "Name" veld als je alle Appx Packages opzoekt via Get-AppxPackage
+# List of Appx packages you want to check and remove
+# This is the "Name" field when you look up all Appx Packages with Get-AppxPackage
 $appxPackages = @(
     "NotepadPlusPlus",
     "Microsoft.LanguageExperiencePacknl-NL",
     "PDFelement.ShellExtension",
     "Microsoft.Winget.Source",
-    "3CXDMCC.3CX"	
+    "aimgr",	
+    "3CXDMCC.3CX"
 )
 
-# Functie om een Appx-pakket te verwijderen als deze is geïnstalleerd
+# ================================
+# BitLocker check and disable
+# ================================
+
+function Start-BitLockerDisableIfNeeded {
+    param (
+        [string]$MountPoint = "C:"
+    )
+
+    Write-Host "Checking whether BitLocker is enabled on $MountPoint..."
+
+    try {
+        $bitLockerVolume = Get-BitLockerVolume -MountPoint $MountPoint -ErrorAction Stop
+    }
+    catch {
+        Write-Host "Could not retrieve BitLocker status for $MountPoint. Check whether the BitLocker PowerShell module is available."
+        Write-Host "Error message: $($_.Exception.Message)"
+        exit 1
+    }
+
+    Write-Host "BitLocker ProtectionStatus: $($bitLockerVolume.ProtectionStatus)"
+    Write-Host "BitLocker VolumeStatus: $($bitLockerVolume.VolumeStatus)"
+    Write-Host "BitLocker Encryption percentage: $($bitLockerVolume.EncryptionPercentage)%"
+
+    if ($bitLockerVolume.VolumeStatus -eq "FullyDecrypted") {
+        Write-Host "BitLocker is already fully disabled on $MountPoint."
+        return
+    }
+
+    Write-Host "BitLocker is still active or the drive is still encrypted. BitLocker will now be disabled on $MountPoint..."
+    
+    try {
+        Disable-BitLocker -MountPoint $MountPoint -ErrorAction Stop
+        Write-Host "BitLocker decryption has started on $MountPoint. AppX packages will now be removed while this continues in the background."
+    }
+    catch {
+        Write-Host "Error while disabling BitLocker on $MountPoint."
+        Write-Host "Error message: $($_.Exception.Message)"
+        exit 1
+    }
+}
+
+function Wait-BitLockerFullyDecrypted {
+    param (
+        [string]$MountPoint = "C:",
+        [int]$CheckIntervalSeconds = 30
+    )
+
+    Write-Host "Checking whether BitLocker is fully disabled before Sysprep starts..."
+
+    while ($true) {
+        try {
+            $bitLockerVolume = Get-BitLockerVolume -MountPoint $MountPoint -ErrorAction Stop
+        }
+        catch {
+            Write-Host "Could not retrieve BitLocker status again for $MountPoint."
+            Write-Host "Error message: $($_.Exception.Message)"
+            exit 1
+        }
+
+        $volumeStatus = $bitLockerVolume.VolumeStatus
+        $protectionStatus = $bitLockerVolume.ProtectionStatus
+        $encryptionPercentage = $bitLockerVolume.EncryptionPercentage
+
+        Write-Host "BitLocker status $MountPoint - VolumeStatus: $volumeStatus | ProtectionStatus: $protectionStatus | Encryption: $encryptionPercentage%"
+
+        if ($volumeStatus -eq "FullyDecrypted") {
+            Write-Host "BitLocker is fully disabled on $MountPoint. Sysprep can now safely start."
+            break
+        }
+
+        if ($volumeStatus -ne "DecryptionInProgress") {
+            Write-Host "BitLocker is not fully decrypted yet and does not appear to be actively decrypting. Running Disable-BitLocker again..."
+            try {
+                Disable-BitLocker -MountPoint $MountPoint -ErrorAction Stop
+            }
+            catch {
+                Write-Host "Could not run Disable-BitLocker again."
+                Write-Host "Error message: $($_.Exception.Message)"
+                exit 1
+            }
+        }
+
+        Write-Host "Waiting for BitLocker decryption..."
+        Start-Sleep -Seconds $CheckIntervalSeconds
+    }
+}
+
+# Start BitLocker decryption as early as possible
+Start-BitLockerDisableIfNeeded -MountPoint "C:"
+
+
+# ==========================================
+# Function to remove AppX packages
+# ==========================================
+
 function Remove-AppxPackageIfInstalled {
     param (
         [string]$packageName
     )
 
-    # Zoek naar het Appx-pakket
+    # Search for the AppX package
     $installedPackage = Get-AppxPackage -Name $packageName -ErrorAction SilentlyContinue
 
     if ($installedPackage) {
-        Write-Host "$packageName is geïnstalleerd. Verwijderen..."
-        Remove-AppxPackage -Package $installedPackage.PackageFullName
-        if ($?) {
-            Write-Host "$packageName succesvol verwijderd."
-        } else {
-            Write-Host "Fout bij het verwijderen van $packageName."
+        Write-Host "$packageName is installed. Removing..."
+
+        try {
+            Remove-AppxPackage -Package $installedPackage.PackageFullName -ErrorAction Stop
+            Write-Host "$packageName successfully removed."
         }
-    } else {
-        Write-Host "$packageName is niet geïnstalleerd."
+        catch {
+            Write-Host "Error while removing $packageName."
+            Write-Host "Error message: $($_.Exception.Message)"
+        }
+    }
+    else {
+        Write-Host "$packageName is not installed."
     }
 }
 
-# Controleer en verwijder elk pakket in de lijst
+
+# Check and remove each package in the list
 foreach ($appx in $appxPackages) {
     Remove-AppxPackageIfInstalled -packageName $appx
 }
 
-Write-Host "Mogelijke foutmeldingen opgelost, nu door naar de Sysprep."
 
-# Sysprep-commando
+# ==========================================
+# Wait until BitLocker is fully disabled
+# ==========================================
 
-C:\Windows\system32\sysprep\sysprep.exe /generalize /shutdown /oobe
+Wait-BitLockerFullyDecrypted -MountPoint "C:" -CheckIntervalSeconds 30
+
+
+Write-Host "Possible error messages resolved, now proceeding to Sysprep."
+
+
+# =================
+# Sysprep command
+# =================
+
+C:\Windows\System32\Sysprep\sysprep.exe /generalize /shutdown /oobe
